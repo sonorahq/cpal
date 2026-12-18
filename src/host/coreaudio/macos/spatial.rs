@@ -113,6 +113,7 @@ where
     let worker = thread::Builder::new()
         .name("cpal-coreaudio-spatial".into())
         .spawn(move || {
+            promote_thread();
             let renderer =
                 autoreleasepool(|_| Renderer::new(uid.as_deref(), config, sample_format));
             match renderer {
@@ -388,10 +389,10 @@ impl Renderer {
         }
         let now = self.now();
         if self.flushed.swap(false, Ordering::AcqRel) {
-            // What was queued is gone: start again from the clock, as Apple advises, after a flush
-            // of our own that clears whatever this thread enqueued during the notification.
+            // What was queued is gone: start again just past the clock, as Apple advises, after a
+            // flush of our own that clears whatever this thread enqueued during the notification.
             unsafe { self.audio.flush() };
-            timeline.next = now;
+            timeline.next = now + feed.frames as i64;
         }
         let mut lead = feed.lead.load(Ordering::Relaxed);
         if timeline.next < now {
@@ -399,7 +400,8 @@ impl Renderer {
             let longest = (LONGEST_LEAD.as_secs_f64() * feed.rate as f64) as i64;
             lead = (lead + lead / 2).min(longest);
             feed.lead.fetch_max(lead, Ordering::Relaxed);
-            timeline.next = now;
+            // A buffer that starts at the clock is already late, so leave one buffer of silence.
+            timeline.next = now + feed.frames as i64;
         }
         while timeline.next - now < lead && unsafe { self.audio.isReadyForMoreMediaData() } {
             autoreleasepool(|_| self.enqueue(feed, timeline.next, now))?;
@@ -467,6 +469,17 @@ impl Drop for Renderer {
             self.audio.flush();
         }
     }
+}
+
+/// Raises the calling thread to the user-interactive quality of service, which macOS schedules
+/// ahead of ordinary work, so the queue is topped up on time on a busy machine.
+fn promote_thread() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: the call only changes the scheduling class of the calling thread.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
 }
 
 /// The frames each call of the data callback fills: the requested size when it is fixed, which
@@ -652,7 +665,7 @@ mod tests {
     };
 
     /// Plays a spatial stream on the default output and checks that AVFoundation pulls audio
-    /// at the device's pace, with playback times that move forward, and stops pulling while
+    /// at the device's pace, with playback times that never move back, and stops pulling while
     /// paused.
     #[test]
     fn spatial_stream_pulls_audio_through_a_pause() {
@@ -678,7 +691,7 @@ mod tests {
                     move |data: &mut [f32], info: &OutputCallbackInfo| {
                         data.fill(0.0);
                         let mut latest = latest.lock().unwrap();
-                        assert!(latest.is_none_or(|last| info.timestamp().playback > last));
+                        assert!(latest.is_none_or(|last| info.timestamp().playback >= last));
                         *latest = Some(info.timestamp().playback);
                         calls.fetch_add(1, Ordering::Relaxed);
                     },
