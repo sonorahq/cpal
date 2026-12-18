@@ -2,7 +2,8 @@ name: Spatial output
 
 on:
   push:
-    branches: [feat/avfoundation-output]
+    branches: [pulse-stream-names]
+  pull_request:
   workflow_dispatch:
 
 jobs:
