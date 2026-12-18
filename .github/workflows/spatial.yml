@@ -1,0 +1,27 @@
+name: Spatial output
+
+on:
+  push:
+    branches: [feat/avfoundation-output]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Output devices
+        run: system_profiler SPAudioDataType
+
+      - name: Core Audio tests
+        run: cargo test --lib host::coreaudio -- --nocapture --test-threads 1

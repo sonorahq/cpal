@@ -24,6 +24,7 @@ mod device;
 pub mod enumerate;
 mod loopback;
 mod property_listener;
+mod spatial;
 pub use device::Device;
 
 /// CoreAudio host, the default host on macOS.
@@ -317,21 +318,27 @@ impl DefaultOutputMonitor {
                             );
                         }
                         Some(device) => {
-                            // DefaultOutput AudioUnit rerouted automatically: recompute and notify
-                            // the buffer depth for the new device.
-                            if let Some((frames, scope)) = &latency_refresh {
-                                if let Ok(inner) = stream.lock() {
-                                    let depth =
-                                        device::get_device_buffer_frame_size(&inner.audio_unit)
-                                            .ok()
-                                            .map_or(0, |buffer| {
-                                                buffer
+                            // The output rerouted to the new default on its own: recompute the
+                            // buffer depth for the new device.
+                            if let Ok(inner) = stream.lock() {
+                                match &inner.output {
+                                    Output::Unit(audio_unit) => {
+                                        if let Some((frames, scope)) = &latency_refresh {
+                                            let depth =
+                                                device::get_device_buffer_frame_size(audio_unit)
+                                                    .ok()
+                                                    .map_or(0, |buffer| {
+                                                        buffer
                                                     + device::get_device_extra_latency_frames(
-                                                        &inner.audio_unit,
-                                                        *scope,
+                                                        audio_unit, *scope,
                                                     )
-                                            });
-                                    frames.store(depth, Ordering::Relaxed);
+                                                    });
+                                            frames.store(depth, Ordering::Relaxed);
+                                        }
+                                    }
+                                    Output::Spatial(spatial) => {
+                                        spatial.follow(device.audio_device_id)
+                                    }
                                 }
                             }
                             _overload_shutdown_tx = spawn_overload_listener(
@@ -371,9 +378,18 @@ impl Monitor for DefaultOutputMonitor {
     }
 }
 
+/// What a stream plays or records through.
+enum Output {
+    /// A HAL or DefaultOutput AudioUnit, which calls back on Core Audio's I/O thread.
+    Unit(AudioUnit),
+    /// AVFoundation's sample buffer renderer, fed from a thread of the stream's own, so macOS can
+    /// spatialize the output.
+    Spatial(spatial::Output),
+}
+
 struct StreamInner {
     playing: bool,
-    audio_unit: AudioUnit,
+    output: Output,
     // Track the device with which the audio unit was spawned
     _device_id: AudioDeviceID,
     /// Manage the lifetime of the aggregate device used for loopback recording
@@ -383,9 +399,12 @@ struct StreamInner {
 impl StreamInner {
     fn play(&mut self) -> Result<(), Error> {
         if !self.playing {
-            self.audio_unit
-                .start()
-                .context("Failed to start audio unit")?;
+            match &mut self.output {
+                Output::Unit(audio_unit) => {
+                    audio_unit.start().context("Failed to start audio unit")?
+                }
+                Output::Spatial(spatial) => spatial.play()?,
+            }
             self.playing = true;
         }
         Ok(())
@@ -393,12 +412,24 @@ impl StreamInner {
 
     fn pause(&mut self) -> Result<(), Error> {
         if self.playing {
-            self.audio_unit
-                .stop()
-                .context("Failed to stop audio unit")?;
+            match &mut self.output {
+                Output::Unit(audio_unit) => {
+                    audio_unit.stop().context("Failed to stop audio unit")?
+                }
+                Output::Spatial(spatial) => spatial.pause()?,
+            }
             self.playing = false;
         }
         Ok(())
+    }
+
+    fn buffer_size(&self) -> Result<FrameCount, Error> {
+        match &self.output {
+            Output::Unit(audio_unit) => device::get_device_buffer_frame_size(audio_unit)
+                .map(|size| size as FrameCount)
+                .context("Failed to get buffer frame size"),
+            Output::Spatial(spatial) => Ok(spatial.buffer_size()),
+        }
     }
 }
 
@@ -445,12 +476,10 @@ impl StreamTrait for Stream {
     }
 
     fn buffer_size(&self) -> Result<FrameCount, Error> {
-        let stream = self.inner.lock().map_err(|_| {
-            Error::with_message(ErrorKind::StreamInvalidated, "Stream lock poisoned")
-        })?;
-        device::get_device_buffer_frame_size(&stream.audio_unit)
-            .map(|size| size as FrameCount)
-            .context("Failed to get buffer frame size")
+        self.inner
+            .lock()
+            .map_err(|_| Error::with_message(ErrorKind::StreamInvalidated, "Stream lock poisoned"))?
+            .buffer_size()
     }
 }
 

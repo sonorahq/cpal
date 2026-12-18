@@ -40,8 +40,8 @@ use objc2_core_foundation::{CFRetained, CFString};
 
 pub use super::enumerate::{SupportedInputConfigs, SupportedOutputConfigs};
 use super::{
-    asbd_from_config, check_os_status, host_time_to_stream_instant, DefaultOutputMonitor,
-    DisconnectManager, Monitor, Stream,
+    asbd_from_config, check_os_status, host_time_to_stream_instant, spatial, DefaultOutputMonitor,
+    DisconnectManager, Monitor, Output, Stream,
 };
 use crate::{
     host::{
@@ -255,7 +255,9 @@ fn audio_unit_from_device(
     }
 }
 
-fn get_io_buffer_frame_size_range(device_id: AudioDeviceID) -> Result<SupportedBufferSize, Error> {
+pub(super) fn get_io_buffer_frame_size_range(
+    device_id: AudioDeviceID,
+) -> Result<SupportedBufferSize, Error> {
     let property_address = AudioObjectPropertyAddress {
         mSelector: kAudioDevicePropertyBufferFrameSizeRange,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -361,6 +363,8 @@ impl DeviceTrait for Device {
 pub struct Device {
     pub(crate) audio_device_id: AudioDeviceID,
     pub(crate) is_default_output: bool,
+    /// Whether output streams play through AVFoundation, see [`Device::with_spatial_audio`].
+    pub(crate) spatial: bool,
 }
 
 impl Device {
@@ -370,7 +374,24 @@ impl Device {
         Self {
             audio_device_id,
             is_default_output: false,
+            spatial: false,
         }
+    }
+
+    /// Plays the output streams built from this device through AVFoundation instead of an
+    /// AudioUnit, so macOS offers Spatialize Stereo and head tracking for them in Control Center.
+    ///
+    /// Such a stream keeps more audio queued ahead of the speaker than an AudioUnit does, so a
+    /// change in what the data callback writes is heard later. Before macOS 12 and for input
+    /// streams the setting does nothing.
+    pub fn with_spatial_audio(mut self, enabled: bool) -> Self {
+        self.spatial = enabled;
+        self
+    }
+
+    /// Whether output streams built from this device play through AVFoundation.
+    pub fn spatial_audio(&self) -> bool {
+        self.spatial
     }
 
     /// Checks if this device is an aggregate device.
@@ -801,7 +822,7 @@ impl Device {
 
         let inner_arc = Arc::new(Mutex::new(StreamInner {
             playing: false,
-            audio_unit,
+            output: Output::Unit(audio_unit),
             _device_id: self.audio_device_id,
             _loopback_device: loopback_aggregate,
         }));
@@ -846,6 +867,10 @@ impl Device {
         .is_err()
         {
             set_sample_rate(self.audio_device_id, config.sample_rate, timeout)?;
+        }
+
+        if self.spatial && spatial::available() {
+            return spatial::build(self, config, sample_format, data_callback, error_callback);
         }
 
         let mode = if self.is_default_output {
@@ -931,7 +956,7 @@ impl Device {
 
         let inner_arc = Arc::new(Mutex::new(StreamInner {
             playing: false,
-            audio_unit,
+            output: Output::Unit(audio_unit),
             _device_id: self.audio_device_id,
             _loopback_device: None,
         }));

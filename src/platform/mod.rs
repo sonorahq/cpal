@@ -879,6 +879,33 @@ mod platform_impl {
             .expect("the default host should always be available")
             .into()
     }
+
+    #[cfg(target_os = "macos")]
+    impl Device {
+        /// Plays the output streams built from this device through AVFoundation, so macOS offers
+        /// Spatialize Stereo and head tracking for them. A device of another host comes back
+        /// unchanged.
+        ///
+        /// Such a stream keeps more audio queued ahead of the speaker than an AudioUnit does, so a
+        /// change in what the data callback writes is heard later. Before macOS 12 and for input
+        /// streams the setting does nothing.
+        pub fn with_spatial_audio(self, enabled: bool) -> Self {
+            #[allow(unreachable_patterns)]
+            match self.into_inner() {
+                DeviceInner::CoreAudio(device) => device.with_spatial_audio(enabled).into(),
+                other => other.into(),
+            }
+        }
+
+        /// Whether output streams built from this device play through AVFoundation.
+        pub fn spatial_audio(&self) -> bool {
+            #[allow(unreachable_patterns)]
+            match self.as_inner() {
+                DeviceInner::CoreAudio(device) => device.spatial_audio(),
+                _ => false,
+            }
+        }
+    }
 }
 
 #[cfg(all(
