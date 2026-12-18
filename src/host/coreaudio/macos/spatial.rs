@@ -382,6 +382,16 @@ impl Renderer {
         }
     }
 
+    /// Starts the renderer over after it dropped its queue on its own, as a pause and a play would.
+    ///
+    /// A spatial audio mode change rebuilds the renderer's audio queue while the clock runs, and
+    /// a queue rebuilt that way may stay silent while the clock goes on. Stopping the clock first
+    /// makes the next start anchor the clock afresh, as the first play did.
+    fn restart(&self, feed: &mut Feed, timeline: &mut Timeline) -> Result<(), Error> {
+        self.pause(timeline);
+        self.play(feed, timeline)
+    }
+
     /// Tops the queue up to its lead and returns how long to wait before the next top-up.
     fn pace(&self, feed: &mut Feed, timeline: &mut Timeline) -> Result<Duration, Error> {
         if unsafe { self.audio.status() } == AVQueuedSampleBufferRenderingStatus::Failed {
@@ -393,13 +403,10 @@ impl Renderer {
                 format!("spatial renderer failed: {reason}"),
             ));
         }
-        let now = self.now();
         if self.flushed.swap(false, Ordering::AcqRel) {
-            // What was queued is gone: start again just past the clock, as Apple advises, after a
-            // flush of our own that clears whatever this thread enqueued during the notification.
-            unsafe { self.audio.flush() };
-            timeline.next = now + feed.frames as i64;
+            self.restart(feed, timeline)?;
         }
+        let now = self.now();
         let mut lead = feed.lead.load(Ordering::Relaxed);
         if timeline.next < now {
             let _ = try_emit_error(&feed.error_callback, ErrorKind::Xrun.into());
