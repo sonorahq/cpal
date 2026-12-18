@@ -409,27 +409,11 @@ impl Renderer {
             // A buffer that starts at the clock is already late, so leave one buffer of silence.
             timeline.next = now + feed.frames as i64;
         }
-        #[cfg(test)]
-        let (before, mut refused) = (timeline.next, false);
-        while timeline.next - now < lead {
-            if !unsafe { self.audio.isReadyForMoreMediaData() } {
-                #[cfg(test)]
-                {
-                    refused = true;
-                }
-                break;
-            }
+        while timeline.next - now < lead && unsafe { self.audio.isReadyForMoreMediaData() } {
             autoreleasepool(|_| self.enqueue(feed, timeline.next, now))?;
             timeline.next += feed.frames as i64;
             timeline.fed = Instant::now();
         }
-        #[cfg(test)]
-        eprintln!(
-            "spatial trace: now {now} next {} lead {lead} enqueued {} refused {refused} status {:?}",
-            timeline.next,
-            (timeline.next - before) / feed.frames as i64,
-            unsafe { self.audio.status() }.0,
-        );
         if timeline.fed.elapsed() > STALL {
             return Err(Error::with_message(
                 ErrorKind::StreamInvalidated,
