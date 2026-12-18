@@ -347,25 +347,31 @@ impl Renderer {
         }
     }
 
-    /// Fills the queue up to its lead from frame zero and starts the clock there.
+    /// Fills the queue up to its lead from where the stopped clock stands and starts it there.
+    ///
+    /// The clock keeps its time across a pause. AVFoundation applies a new clock time some time
+    /// after it is set, so moving it would leave the feeding loop reading a time the clock has
+    /// already left.
     fn play(&self, feed: &mut Feed, timeline: &mut Timeline) -> Result<(), Error> {
         if timeline.playing {
             return Ok(());
         }
+        let start = self.now();
         let lead = feed.lead.load(Ordering::Relaxed);
-        timeline.next = 0;
-        while timeline.next < lead {
-            autoreleasepool(|_| self.enqueue(feed, timeline.next, 0))?;
+        timeline.next = start;
+        while timeline.next - start < lead {
+            autoreleasepool(|_| self.enqueue(feed, timeline.next, start))?;
             timeline.next += feed.frames as i64;
         }
-        unsafe { self.clock.setRate_time(1.0, CMTime::new(0, self.rate)) };
+        unsafe { self.clock.setRate(1.0) };
         timeline.playing = true;
         timeline.fed = Instant::now();
         Ok(())
     }
 
-    /// Stops the clock and drops what is queued, as stopping an AudioUnit drops what it holds, so
-    /// the next play starts with fresh audio rather than the tail of what played before.
+    /// Stops the clock where it stands and drops what is queued, as stopping an AudioUnit drops
+    /// what it holds, so the next play starts with fresh audio rather than the tail of what
+    /// played before.
     fn pause(&self, timeline: &mut Timeline) {
         if timeline.playing {
             unsafe {
