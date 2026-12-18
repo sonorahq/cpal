@@ -11,7 +11,7 @@ use std::{
     ptr::{null, null_mut, NonNull},
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -182,8 +182,21 @@ impl Output {
         self.send(Command::Play)
     }
 
+    /// Returns once the feeding thread has stopped calling the data callback, as stopping an
+    /// AudioUnit does. Called on the feeding thread itself, from a callback, it cannot wait and
+    /// returns at once.
     pub(super) fn pause(&self) -> Result<(), Error> {
-        self.send(Command::Pause)
+        let (done, paused) = mpsc::sync_channel(1);
+        self.send(Command::Pause(done))?;
+        let on_worker = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.thread().id() == thread::current().id());
+        if !on_worker {
+            // a feeding thread that ends on an error drops the pause unanswered
+            let _ = paused.recv();
+        }
+        Ok(())
     }
 
     /// The number of frames each call of the data callback fills.
@@ -216,10 +229,11 @@ impl Drop for Output {
     }
 }
 
-/// What the stream's handle asks of its feeding thread.
+/// What the stream's handle asks of its feeding thread. A pause is answered on its sender once
+/// the thread has stopped feeding.
 enum Command {
     Play,
-    Pause,
+    Pause(SyncSender<()>),
     Stop,
 }
 
@@ -312,38 +326,43 @@ impl Renderer {
         }
     }
 
-    /// Feeds the renderer and answers the stream's commands until the stream is dropped.
+    /// Feeds the renderer and answers the stream's commands until the stream is dropped or
+    /// fails. A failure is reported once the thread has stopped taking commands, so a command
+    /// sent after it answers `StreamInvalidated`.
     fn run(&self, mut feed: Feed, commands: Receiver<Command>) {
         let mut timeline = Timeline {
             playing: false,
             next: 0,
             fed: Instant::now(),
         };
-        let mut broken = false;
-        loop {
+        let failure = loop {
             let command = match timeline.playing {
                 true => match self.pace(&mut feed, &mut timeline) {
                     Ok(wait) => commands.recv_timeout(wait),
-                    Err(err) => {
-                        self.pause(&mut timeline);
-                        broken = true;
-                        emit_error(&feed.error_callback, err);
-                        commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                    }
+                    Err(err) => break Some(err),
                 },
                 false => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match command {
-                Ok(Command::Play) if !broken => {
+                Ok(Command::Play) => {
                     if let Err(err) = self.play(&mut feed, &mut timeline) {
-                        broken = true;
-                        emit_error(&feed.error_callback, err);
+                        break Some(err);
                     }
                 }
-                Ok(Command::Pause) => self.pause(&mut timeline),
-                Ok(Command::Play) | Err(RecvTimeoutError::Timeout) => {}
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Pause(done)) => {
+                    self.pause(&mut timeline);
+                    let _ = done.send(());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break None,
             }
+        };
+        self.pause(&mut timeline);
+        // a pause waiting on this thread returns once the channel closes, so the error callback
+        // may take whatever the pausing thread holds
+        drop(commands);
+        if let Some(err) = failure {
+            emit_error(&feed.error_callback, err);
         }
     }
 
@@ -356,6 +375,8 @@ impl Renderer {
         if timeline.playing {
             return Ok(());
         }
+        // a flush while paused found the queue already empty
+        self.flushed.store(false, Ordering::Release);
         let start = self.now();
         let lead = feed.lead.load(Ordering::Relaxed);
         timeline.next = start;
