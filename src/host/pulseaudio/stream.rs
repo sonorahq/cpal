@@ -149,6 +149,19 @@ impl StreamTrait for Stream {
 }
 
 impl Stream {
+    /// Renames the stream while it plays, which the server shows as its `media.name`.
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if the name contains a NUL byte.
+    pub fn set_name(&self, name: &str) -> Result<(), Error> {
+        let name = std::ffi::CString::new(name)
+            .map_err(|e| Error::with_message(ErrorKind::InvalidInput, e.to_string()))?;
+        match &self.inner {
+            StreamInner::Playback(stream, _, _) => block_on(stream.set_name(name)),
+            StreamInner::Record(stream, _, _) => block_on(stream.set_name(name)),
+        }
+        .map_err(Error::from)
+    }
+
     pub fn new_playback<D, E>(
         client: pulseaudio::Client,
         params: protocol::PlaybackStreamParams,
