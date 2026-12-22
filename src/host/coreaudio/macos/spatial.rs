@@ -32,10 +32,10 @@ use objc2_av_foundation::{
 };
 use objc2_core_audio::{
     kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyLatency,
-    kAudioDevicePropertySafetyOffset, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, AudioDeviceID,
-    AudioObjectGetPropertyData, AudioObjectPropertyAddress, AudioObjectPropertyScope,
-    AudioObjectPropertySelector,
+    kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioStreamPropertyLatency,
+    AudioDeviceID, AudioObjectGetPropertyData, AudioObjectPropertyAddress,
+    AudioObjectPropertyScope, AudioObjectPropertySelector,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
@@ -61,7 +61,8 @@ use crate::{
 const MARGIN: Duration = Duration::from_millis(50);
 /// The most audio the queue grows to after underruns.
 const LONGEST_LEAD: Duration = Duration::from_secs(1);
-/// How long the renderer may refuse audio while playing before the stream reports it broken.
+/// How long the renderer may refuse audio beyond what is queued ahead of the clock before the
+/// stream reports it broken.
 const STALL: Duration = Duration::from_secs(2);
 /// The buffer a stream with `BufferSize::Default` fills when the device does not report its own.
 const DEFAULT_FRAMES: usize = 512;
@@ -432,7 +433,7 @@ impl Renderer {
         if timeline.next < now {
             let _ = try_emit_error(&feed.error_callback, ErrorKind::Xrun.into());
             let longest = (LONGEST_LEAD.as_secs_f64() * feed.rate as f64) as i64;
-            lead = (lead + lead / 2).min(longest);
+            lead = (lead + lead / 2).min(longest.max(lead));
             feed.lead.fetch_max(lead, Ordering::Relaxed);
             // A buffer that starts at the clock is already late, so leave one buffer of silence.
             timeline.next = now + feed.frames as i64;
@@ -442,7 +443,8 @@ impl Renderer {
             timeline.next += feed.frames as i64;
             timeline.fed = Instant::now();
         }
-        if timeline.fed.elapsed() > STALL {
+        let ahead = (timeline.next - now).max(lead);
+        if timeline.fed.elapsed() > STALL + frames_to_duration(ahead as FrameCount, feed.rate) {
             return Err(Error::with_message(
                 ErrorKind::StreamInvalidated,
                 "spatial renderer stopped taking audio",
@@ -543,9 +545,22 @@ fn buffer_frames(device: AudioDeviceID, size: BufferSize) -> Result<usize, Error
     }
 }
 
-/// How many frames to keep queued ahead of the clock on `device`: everything the device holds
-/// back before the speaker, two buffers of the stream and [`MARGIN`].
+/// How many frames to keep queued ahead of the clock on `device`: everything the device and the
+/// first output stream hold back before the speaker, two buffers of the stream and [`MARGIN`].
+/// Some devices report buffering on the stream rather than on the device.
 fn lead_frames(device: AudioDeviceID, frames: usize, rate: SampleRate) -> i64 {
+    let stream_latency = device_u32(
+        device,
+        kAudioDevicePropertyStreams,
+        kAudioObjectPropertyScopeOutput,
+    )
+    .and_then(|stream| {
+        device_u32(
+            stream,
+            kAudioStreamPropertyLatency,
+            kAudioObjectPropertyScopeGlobal,
+        )
+    });
     let held: u32 = [
         (kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput),
         (
@@ -559,6 +574,7 @@ fn lead_frames(device: AudioDeviceID, frames: usize, rate: SampleRate) -> i64 {
     ]
     .into_iter()
     .filter_map(|(selector, scope)| device_u32(device, selector, scope))
+    .chain(stream_latency)
     .sum();
     let margin = (MARGIN.as_secs_f64() * rate as f64) as i64;
     i64::from(held) + 2 * frames as i64 + margin
@@ -577,8 +593,8 @@ fn device_u32(
     };
     let mut value = 0u32;
     let mut size = mem::size_of::<u32>() as u32;
-    // SAFETY: every selector passed here names a UInt32 property, and the status is checked
-    // before the value is used.
+    // SAFETY: every selector passed here names a UInt32 property or an array of them, of which
+    // the first element fits the buffer, and the status is checked before the value is used.
     let status = unsafe {
         AudioObjectGetPropertyData(
             device,
