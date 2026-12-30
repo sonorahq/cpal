@@ -128,6 +128,8 @@ impl From<pulseaudio::ClientError> for Error {
 pub struct Identity {
     application: Option<ApplicationInfo>,
     stream: StreamMetadata,
+    /// Whether output streams leave out the latency in their callbacks' timestamps.
+    untimed: bool,
 }
 
 impl Identity {
@@ -216,6 +218,21 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .stream = metadata;
         Ok(())
+    }
+
+    /// Sets whether the output streams built from this host's devices from now on ask the server
+    /// how late they play, which they do by default.
+    ///
+    /// Such a stream asks after every callback and at least every 100 ms, paused or not. One that
+    /// does not reports the time of the callback as `playback` in [`OutputStreamTimestamp`], and
+    /// wakes for nothing while it is paused.
+    ///
+    /// [`OutputStreamTimestamp`]: crate::OutputStreamTimestamp
+    pub fn set_output_latency(&mut self, enabled: bool) {
+        self.identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .untimed = !enabled;
     }
 
     fn connect(application: Option<ApplicationInfo>) -> Result<Self, Error> {
@@ -592,6 +609,7 @@ impl DeviceTrait for Device {
         // to a different sink, pulling `playback` backward.
         let data_callback = crate::host::monotonic_output_callback(data_callback);
         let client = client.clone();
+        let timed = !identity.lock().unwrap_or_else(|e| e.into_inner()).untimed;
         let stream = if let Some(dur) = timeout {
             // Run stream creation on a thread so we can bound the wait. If the PulseAudio server
             // is hung, `create_playback_stream` would block forever.
@@ -600,6 +618,7 @@ impl DeviceTrait for Device {
                 tx.send(stream::Stream::new_playback(
                     client,
                     params,
+                    timed,
                     data_callback,
                     error_callback,
                 ))
@@ -613,7 +632,7 @@ impl DeviceTrait for Device {
                 )),
             }
         } else {
-            stream::Stream::new_playback(client, params, data_callback, error_callback)
+            stream::Stream::new_playback(client, params, timed, data_callback, error_callback)
         }?;
         stream.signal_ready();
         Ok(stream)
@@ -822,6 +841,7 @@ mod tests {
                 name: Some("A song".into()),
                 role: Some(StreamRole::Communication),
             },
+            untimed: false,
         };
         assert_eq!(
             identity.props(),

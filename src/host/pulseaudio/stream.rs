@@ -162,9 +162,12 @@ impl Stream {
         .map_err(Error::from)
     }
 
+    /// Opens an output stream. A `timed` one keeps asking the server for its latency on a thread
+    /// of its own, and any other gives callbacks the time they run at as the time they play.
     pub fn new_playback<D, E>(
         client: pulseaudio::Client,
         params: protocol::PlaybackStreamParams,
+        timed: bool,
         mut data_callback: D,
         error_callback: E,
     ) -> Result<Self, Error>
@@ -244,9 +247,11 @@ impl Stream {
             data_callback(&mut data, &OutputCallbackInfo { timestamp });
 
             // Notify the latency thread that audio was written, so it updates timing info.
-            let (lock, cvar) = &*update_callback;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cvar.notify_one();
+            if timed {
+                let (lock, cvar) = &*update_callback;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_one();
+            }
 
             // We always consider the full buffer filled, because cpal's
             // user-facing API doesn't allow short writes.
@@ -282,6 +287,14 @@ impl Stream {
                 }
             }
         });
+        latch.add_thread(driver_handle.thread().clone());
+        if !timed {
+            return Ok(Self {
+                inner: StreamInner::Playback(stream, start, handle),
+                workers: vec![driver_handle],
+                latch,
+            });
+        }
 
         let cancel_thread = handle.cancel.clone();
         let update_thread = handle.update.clone();
@@ -327,7 +340,6 @@ impl Stream {
             }
         });
 
-        latch.add_thread(driver_handle.thread().clone());
         latch.add_thread(latency_handle.thread().clone());
         Ok(Self {
             inner: StreamInner::Playback(stream, start, handle),
